@@ -76,20 +76,22 @@ func Start(configDir, homeDir, tmpDir, deviceName, guiUser, guiPassword string) 
 	attempted = true
 
 	// Bound here rather than left to the configuration, so that the GUI is always on loopback,
-	// over TLS, and on a port that is known to be free. Every app on the device can reach a
-	// loopback listener, so TLS is what keeps another app that grabs the port from impersonating
-	// the GUI to the WebView: Syncthing serves its self-signed certificate, whose key never leaves
-	// this app's private storage, and the WebView pins it (see CertFile). The https:// scheme is
-	// how STGUIADDRESS turns TLS on.
+	// over TLS, and on a port that was free when Start began. An app that takes the port before
+	// Syncthing binds it, near the end of Start, makes Start fail, and the next start looks for a
+	// free port again. Every app on the device can reach a loopback listener, so TLS is what keeps
+	// another app that grabs the port from impersonating the GUI to the WebView: Syncthing serves
+	// its self-signed certificate, whose key never leaves this app's private storage, and the
+	// WebView pins it (see CertFile). The https:// scheme is how STGUIADDRESS turns TLS on.
 	guiAddr, err := freeGUIAddress()
 	if err != nil {
 		return "", fmt.Errorf("find a port for the GUI: %w", err)
 	}
+	guiOrigin := "https://" + guiAddr.String()
 	// A Go library on Android starts out with an empty environment.
 	for name, value := range map[string]string{
 		"HOME":         homeDir,
 		"TMPDIR":       tmpDir,
-		"STGUIADDRESS": "https://" + guiAddr.String(),
+		"STGUIADDRESS": guiOrigin,
 	} {
 		if err := os.Setenv(name, value); err != nil {
 			return "", err
@@ -144,36 +146,34 @@ func Start(configDir, homeDir, tmpDir, deviceName, guiUser, guiPassword string) 
 	// device. Any other name is one the user chose in the GUI.
 	hostname, _ := os.Hostname()
 
-	var passwordErr error
+	// Whoever has a session can change any of the GUI's settings, and they would stay changed from
+	// one run to the next. Some decide how, or whether, the GUI asks for the password and whom it
+	// answers, and the password is only worth something with them as they are by default. Others
+	// decide whether the WebView stays logged in: its session cookie has to go along with the
+	// requests to /rest/, and its session must not run out between them. So the GUI starts over
+	// from Syncthing's defaults, keeping only the theme, which is the user's to choose. That also
+	// covers the settings that later versions of Syncthing add.
+	var gui config.GUIConfiguration
+	structutil.SetDefaults(&gui)
+	// STGUIADDRESS puts the GUI on HTTPS whatever this says, but this is what the GUI's settings
+	// show, and they should not claim otherwise.
+	gui.RawUseTLS = true
+	gui.User = guiUser
+	if err := gui.SetPassword(guiPassword); err != nil {
+		return "", fmt.Errorf("protect the GUI: %w", err)
+	}
+	// The API key lets in whoever has it, without the password, and Syncthing keeps it in the
+	// configuration from one run to the next. Nothing in the app uses it, so replace it.
+	gui.APIKey = rand.String(32)
+
 	if err := modifyAndSave(cfg, func(c *config.Configuration) {
-		// Whoever has a session can change any of the GUI's settings, and they would stay changed
-		// from one run to the next. Some decide how, or whether, the GUI asks for the password and
-		// whom it answers, and the password is only worth something with them as they are by
-		// default. Others decide whether the WebView stays logged in: its session cookie has to go
-		// along with the requests to /rest/, and its session must not run out between them. So
-		// the GUI starts over from Syncthing's defaults, keeping only the theme, which is the
-		// user's to choose. That also covers the settings that later versions of Syncthing add.
-		var gui config.GUIConfiguration
-		structutil.SetDefaults(&gui)
 		gui.Theme = c.GUI.Theme
 		c.GUI = gui
-		c.GUI.Enabled = true
-		// STGUIADDRESS puts the GUI on HTTPS whatever this says, but this is what the GUI's
-		// settings show, and they should not claim otherwise.
-		c.GUI.RawUseTLS = true
-		c.GUI.User = guiUser
-		passwordErr = c.GUI.SetPassword(guiPassword)
-		// The API key lets in whoever has it, without the password, and Syncthing keeps it in the
-		// configuration from one run to the next. Nothing in the app uses it, so replace it.
-		c.GUI.APIKey = rand.String(32)
-		if _, i, ok := c.Device(cfg.MyID()); ok && c.Devices[i].Name == hostname {
+		if dev, i, ok := c.Device(cfg.MyID()); ok && dev.Name == hostname {
 			c.Devices[i].Name = deviceName
 		}
 	}); err != nil {
 		return "", fmt.Errorf("adjust the configuration: %w", err)
-	}
-	if passwordErr != nil {
-		return "", fmt.Errorf("protect the GUI: %w", passwordErr)
 	}
 	earlyService.Add(cfg)
 	config.RegisterInfoMetrics(cfg)
@@ -207,7 +207,7 @@ func Start(configDir, homeDir, tmpDir, deviceName, guiUser, guiPassword string) 
 
 	app = a
 	go watchGUI(a, guiAddr)
-	return "https://" + guiAddr.String() + "/", nil
+	return guiOrigin + "/", nil
 }
 
 // modifyAndSave changes cfg with fn and has the change on disk by the time it returns. cfg must not
@@ -215,11 +215,11 @@ func Start(configDir, homeDir, tmpDir, deviceName, guiUser, guiPassword string) 
 //
 // A change only goes through while the configuration service runs, and the service then waits five
 // seconds before it writes the change to disk, which it announces with a ConfigSaved event. Start
-// changes the configuration every time, and five seconds on the GUI is often up already: it takes the
-// event for a change and reloads the configuration, and with it draws the This Device panel anew,
-// unfolded, even when the user has just folded it. The service also writes the configuration when it stops, though,
-// so running it only for this change and stopping it at once gets the write, and the event, done
-// before there is a GUI to see it.
+// changes the configuration every time, and five seconds on the GUI is often up already: it takes
+// the event for a change and reloads the configuration, and with it draws the This Device panel
+// anew, unfolded, even when the user has just folded it. The service also writes the configuration
+// when it stops, though, so running it only for this change and stopping it at once gets the write,
+// and the event, done before there is a GUI to see it.
 func modifyAndSave(cfg config.Wrapper, fn config.ModifyFunction) error {
 	ctx, cancel := context.WithCancel(context.Background())
 	stopped := make(chan struct{})
